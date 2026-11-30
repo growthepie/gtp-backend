@@ -1,11 +1,10 @@
 import pandas as pd
 import requests
 import json
-import yaml
 
 from src.adapters.abstract_adapters import AbstractAdapter
-from src.gtp_dna import get_gtp_dna_file
-from src.misc.helper_functions import print_init, print_load, print_extract, convert_economics_mapping_into_df
+from src.economics_mapping import load_mapping
+from src.misc.helper_functions import print_init, print_load, print_extract
 
 class AdapterEigenDA(AbstractAdapter):
     def __init__(self, adapter_params: dict, db_connector):
@@ -53,10 +52,9 @@ class AdapterEigenDA(AbstractAdapter):
     ### api call function
 
     def get_economics_mapping(self):
-        # map namespace to origin_key for df, based on economics_mapping.yml
-        data = yaml.load(get_gtp_dna_file("economics_da/economics_mapping.yml"), Loader=yaml.FullLoader)
-        map = convert_economics_mapping_into_df(data)
-        map = map[map['da_layer'] == 'eigenda'][['origin_key', 'namespace']]
+        # map namespace to origin_key for df, based on sys_economics_mapping
+        map = load_mapping(self.db_connector)
+        map = map[map['settlement_layer'] == 'eigenda'][['origin_key', 'namespace']]
         return map
 
     def call_api_endpoint(self):

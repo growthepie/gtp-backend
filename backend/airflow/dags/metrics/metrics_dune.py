@@ -622,10 +622,14 @@ def etl():
     
     @task()
     def check_for_depreciated_L2_trx():
+        ## Detects economics mapping entries that stopped matching (last tx = 2 days ago) and lets Claude fix them:
+        ## investigate -> deterministic gate -> write sys_economics_mapping -> one Discord line
+        ## (Dune table is synced by utility_sql_materialize at 02:30, not here: run_fact_kpis reads it in parallel).
+        ## Falls back to a Discord ping when the gate fails or no Anthropic credentials are configured.
         import os
         from src.db_connector import DbConnector
         from src.adapters.adapter_dune import AdapterDune
-        from src.misc.helper_functions import send_discord_message
+        from src.economics_mapping_agent import handle_alerts
 
         adapter_params = {
             'api_key' : os.getenv("DUNE_API")
@@ -651,38 +655,9 @@ def etl():
         if df.empty:
             return
 
-        for _, row in df.iterrows():
-            send_discord_message(f"<@1139314584671490089> The economics mapping function for **{row.l2}** has changed. Details: settlement on {row.settlement_layer}, {row.no_of_trx} trx per day, from_address: {row.from_address}, to_address: {row.to_address}, method: {row.method}.", os.getenv('DISCORD_ALERTS'))
-
-        from src.claude import ClaudeAgent, ClaudeTask
-        from src.gtp_dna import get_gtp_dna_dispatch_token
-        agent = ClaudeAgent(token=get_gtp_dna_dispatch_token(), repo='growthepie/gtp-dna', workflow='claude-pr.yml')
-
-        changed_chains = "\n".join(
-            f"- {row.l2}: settlement_layer={row.settlement_layer}, from_address={row.from_address}, to_address={row.to_address}, method={row.method}"
-            for _, row in df.iterrows()
-        )
-        task = ClaudeTask(
-            instruction=(
-                f"A Dune monitoring query has detected that the following economics mapping entries have stopped or "
-                f"significantly reduced their on-chain activity. Each entry below is ALREADY in the mapping — it is "
-                f"the KNOWN address that appears to be deprecated or rotated away from.\n\n"
-                f"Alerted entries (existing mapping entries that went inactive):\n{changed_chains}\n\n"
-                f"YOUR TASK: For each chain, use the update-chain-economics-mapping skill to find what NEW contract "
-                f"or EOA has taken over. The alerted address being in the mapping is expected — do NOT conclude "
-                f"'already mapped, nothing to do'. Instead:\n"
-                f"1. Treat the alerted from_address/to_address/method as the DEPRECATED entry.\n"
-                f"2. Run Dune queries for the same from_address to find new to_address destinations it is now using, "
-                f"OR for the same to_address to find new from_address EOAs sending to it.\n"
-                f"3. Check L2Beat contracts for recently added addresses not yet in the mapping.\n"
-                f"4. Add any confirmed new entries. Never remove the old entries.\n"
-                f"5. If Dune shows the alerted address is still active at normal volume with no replacement, "
-                f"it may be a transient outage — report that finding instead of making changes."
-            ),
-            files_hint=["economics_da/economics_mapping.yml"],
-            pr_title=f"fix: update economics mapping for {', '.join(df['l2'].tolist())}",
-        )
-        agent.dispatch(task)
+        results = handle_alerts(df, db_connector, ad)
+        for r in results:
+            print(f"{r['origin_key']}: {r.get('outcome')} {r.get('gate_reasons') or ''}")
 
 
     run_fact_kpis()

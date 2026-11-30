@@ -32,7 +32,8 @@ def backup():
                     'sys_main_conf', 'sys_rpc_config', 'sys_l2beat', 'sys_economics_mapping', 'sys_stables_v2',
                     'oli_oss_directory', 'oli_categories', 'oli_categories_main', 'oli_tags', 'oli_trust_table',
                     'highlights', 'metric_sources', 'robinhood_stock_list',
-                    'blockspace_fact_category_level']
+                    'blockspace_fact_category_level',
+                    'sys_economics_mapping_log'] # last: change history of the economics mapping (replaces git history)
 
         time_str = datetime.now().isoformat()[:10]
         bucket_name = os.getenv("S3_LONG_TERM_BUCKET")

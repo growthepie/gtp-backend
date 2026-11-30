@@ -1,7 +1,6 @@
 from datetime import datetime,timedelta
 from airflow.sdk import dag, task
 from src.misc.airflow_utils import alert_via_webhook
-from src.misc.helper_functions import convert_economics_mapping_into_df
 
 @dag(
     default_args={
@@ -60,23 +59,13 @@ def etl():
 
     @task()
     def run_economics_mapping():
-        import yaml
+        ## sys_economics_mapping is the source of truth now (src/economics_mapping.py); gtp-dna's YAML is no longer read.
+        ## Safety net: re-push to dune.growthepie.l2economics_mapping if it differs from the last push or is >7 days old.
         from src.db_connector import DbConnector
-        from src.gtp_dna import get_gtp_dna_file
-
-        data = yaml.load(get_gtp_dna_file("economics_da/economics_mapping.yml"), Loader=yaml.FullLoader)
-        df = convert_economics_mapping_into_df(data)
-
-        ## in column da_layer rename 'celestia' to 'da_celestia', 'L1' to 'da_ethereum_calldata', 'beacon' to 'da_ethereum_blobs'
-        df['da_layer'] = df['da_layer'].replace({'celestia': 'da_celestia', 'l1': 'da_ethereum_calldata', 'beacon': 'da_ethereum_blobs'})
-
-        ## replace None with 'NA' in all columns
-        df.fillna('NA', inplace=True)
-
-        df.set_index(['origin_key', 'da_layer', 'from_address', 'to_address', 'method', 'namespace'], inplace=True)
+        from src.economics_mapping import sync_to_dune
 
         db_connector = DbConnector()
-        db_connector.upsert_table('sys_economics_mapping', df)
+        sync_to_dune(db_connector, source='sync', skip_if_unchanged_days=7)
 
     @task()
     def run_refresh_materialized_app_view():
