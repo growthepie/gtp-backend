@@ -9,6 +9,56 @@ from src.misc.helper_functions import api_get_call, return_projects_to_load, che
 from src.misc.helper_functions import print_init, print_load, print_extract, send_discord_message
 from src.config import l2_maturity_levels
 
+ETHBEAT_API = 'https://api.ethbeat.org/v1'
+
+## The ETHBEAT API returns badges as display names only. This maps the names of the
+## VM / DA / Stack / Infra badges back to the (type, id) the old L2BEAT summary returned,
+## so the vm/da/stack/infra columns in sys_l2beat keep their values.
+## Source: l2beat/l2beat packages/config/src/common/badges.ts
+ETHBEAT_BADGES = {
+    # VM
+    'EVM': ('VM', 'EVM'),
+    'EVM-like': ('VM', 'EVMLike'),
+    'CairoVM': ('VM', 'CairoVM'),
+    'CartesiVM': ('VM', 'CartesiVM'),
+    'FuelVM': ('VM', 'FuelVM'),
+    'AztecVM': ('VM', 'AztecVM'),
+    'MoveVM': ('VM', 'MoveVM'),
+    'SolanaVM': ('VM', 'SolanaVM'),
+    'WasmVM': ('VM', 'WasmVM'),
+    'Application-specific chain': ('VM', 'AppChain'),
+    # DA
+    'Avail': ('DA', 'Avail'),
+    'Avail with Vector': ('DA', 'AvailVector'),
+    'Celestia': ('DA', 'Celestia'),
+    'Celestia with Blobstream': ('DA', 'CelestiaBlobstream'),
+    'EigenDA': ('DA', 'EigenDA'),
+    'EigenDA with DA Verifier': ('DA', 'EigenDAVerifier'),
+    'NearDA': ('DA', 'NearDA'),
+    'Ethereum with blobs': ('DA', 'EthereumBlobs'),
+    'Ethereum with calldata': ('DA', 'EthereumCalldata'),
+    'Custom DA solution': ('DA', 'CustomDA'),
+    'Data Availability Committee': ('DA', 'DAC'),
+    'Espresso': ('DA', 'Espresso'),
+    'Espresso with HotShot Light Client': ('DA', 'EspressoHotShotLightClient'),
+    # Infra
+    'Part of the Superchain': ('Infra', 'Superchain'),
+    'Uses SHARP': ('Infra', 'SHARP'),
+    'Part of the Agglayer': ('Infra', 'Agglayer'),
+    'Part of the Elastic Chain': ('Infra', 'ElasticChain'),
+    # Stack
+    'Built on OP Stack': ('Stack', 'OPStack'),
+    'Built on Arbitrum Orbit': ('Stack', 'Orbit'),
+    'Built on Arbitrum Nitro': ('Stack', 'Nitro'),
+    'StarkEx': ('Stack', 'StarkEx'),
+    'Built on the ZK Stack': ('Stack', 'ZKStack'),
+    'Built on the CDK Erigon stack': ('Stack', 'CDKErigon'),
+    'Built on the Cartesi stack': ('Stack', 'Cartesi'),
+    'Built on the OP Kailua stack': ('Stack', 'OPKailua'),
+    'Built on the OP Succinct stack': ('Stack', 'OPSuccinct'),
+    'Built on the SN Stack': ('Stack', 'SNStack'),
+}
+
 
 class AdapterL2Beat(AbstractAdapter):
     """
@@ -17,7 +67,7 @@ class AdapterL2Beat(AbstractAdapter):
     """
     def __init__(self, adapter_params:dict, db_connector):
         super().__init__("L2Beat", adapter_params, db_connector)
-        self.base_url = 'https://l2beat.com/api/'
+        self.base_url = ETHBEAT_API
         self.webhook = os.getenv('DISCORD_ALERTS')
         self.webhook_analyst = os.getenv('GTP_AI_WEBHOOK_URL')
         print_init(self.name, self.adapter_params)
@@ -72,6 +122,62 @@ class AdapterL2Beat(AbstractAdapter):
 
     ## ----------------- Helper functions --------------------
 
+    def get_ethbeat_projects(self):
+        """
+        Returns {project_id: project} from ETHBEAT /v1/projects, limited to the set the
+        old L2BEAT summary endpoint returned (active layer 2s and layer 3s), with the old field names:
+        layer -> type, type -> category, stacks -> providers, badges as {id, type, name} objects
+        (VM/DA/Stack/Infra only) and tvs null -> breakdown of zeros.
+        """
+        response = api_get_call(f"{ETHBEAT_API}/projects?isArchived=false", sleeper=10, retries=10)
+        if not response:
+            raise ValueError("L2Beat: could not load projects from the ETHBEAT API")
+        projects = {}
+        for p in response:
+            if p.get('layer') is None or p.get('isArchived'):
+                continue
+            project = dict(p)
+            project['type'] = p['layer']
+            project['category'] = p.get('type')
+            project['providers'] = p.get('stacks') or []
+            project['badges'] = [
+                {'id': ETHBEAT_BADGES[name][1], 'type': ETHBEAT_BADGES[name][0], 'name': name}
+                for name in (p.get('badges') or []) if name in ETHBEAT_BADGES
+            ]
+            if p.get('tvs') is None:
+                project['tvs'] = {'breakdown': {'total': 0, 'ether': 0, 'stablecoin': 0, 'associated': 0}}
+            projects[p['id']] = project
+        return projects
+
+    def get_ethbeat_tvs(self, project_id, sleeper=10, retries=10):
+        """
+        Daily TVS chart of one project (columns: date, value), value = native + canonical + external.
+        Restricted RWA tokens are excluded, as in the old API default. Returns None if the project has no chart.
+        """
+        url = f"{ETHBEAT_API}/tvs/{project_id}?range=max&excludeRwaRestrictedTokens=true"
+        print(url)
+        response_json = api_get_call(url, sleeper=sleeper, retries=retries)
+        if not response_json:
+            return None
+        df = pd.DataFrame({
+            'date': pd.to_datetime([p['timestamp'] for p in response_json], unit='s').date,
+            'value': [sum(p['bySource'].values()) for p in response_json],
+        })
+        return df
+
+    def get_ethbeat_txcount(self, project_id, range='max', sleeper=10, retries=10):
+        """Daily transaction count of one project (columns: date, value). Returns None if the project has no chart."""
+        url = f"{ETHBEAT_API}/activity/{project_id}?range={range}"
+        print(url)
+        response_json = api_get_call(url, sleeper=sleeper, retries=retries)
+        if not response_json:
+            return None
+        df = pd.DataFrame({
+            'date': pd.to_datetime([p['timestamp'] for p in response_json], unit='s').date,
+            'value': [p['txCount'] for p in response_json],
+        })
+        return df
+
     def extract_txcount(self, l2beat_chains):
         dfMain = get_df_kpis()
         for chain in l2beat_chains:
@@ -81,21 +187,8 @@ class AdapterL2Beat(AbstractAdapter):
             if origin_key == 'ethereum':
                 continue
 
-            url = f"https://l2beat.com/api/scaling/activity/{naming}?range=max"       
-            print(url)
-            response_json = api_get_call(url, sleeper=10, retries=10)
-            if response_json['success']:
-                df = pd.json_normalize(response_json['data']['chart'], record_path=['data'], sep='_')
-
-                ## only keep the columns 0 (date), 1 (txcount)
-                df = df.iloc[:,[0,1]]
-                df['date'] = pd.to_datetime(df[0],unit='s')
-                df['date'] = df['date'].dt.date
-                df.drop([0], axis=1, inplace=True)
-                
-                ## rename col 1 into value
-                df.rename(columns={1: 'value'}, inplace=True)
-                df = df[['date','value']]
+            df = self.get_ethbeat_txcount(naming)
+            if df is not None:
                 df['metric_key'] = 'txcount'
                 df['origin_key'] = origin_key
 
@@ -122,23 +215,9 @@ class AdapterL2Beat(AbstractAdapter):
             if origin_key == 'ethereum':
                 continue
 
-            naming = chain.aliases_l2beat_slug
-            url = f"https://l2beat.com/api/scaling/tvs/{naming}?range=max"       
-            print(url)
-            response_json = api_get_call(url, sleeper=10, retries=10)
-            if response_json['success']:
-                df = pd.json_normalize(response_json['data']['chart'], record_path=['data'], sep='_')
-
-                ## only keep the columns 0 (date), 1 (canonical tvl), 2 (external tvl), 3 (native tvl)
-                df = df.iloc[:,[0,1,2,3]]
-                df['date'] = pd.to_datetime(df[0],unit='s')
-                df['date'] = df['date'].dt.date
-
-                df.drop([0], axis=1, inplace=True)
-                ## sum column 1,2,3
-                df['value'] = df.iloc[:,0:3].sum(axis=1)
-                ## drop the 3 tvl columns
-                df = df[['date','value']]
+            naming = chain.aliases_l2beat ## ETHBEAT project id
+            df = self.get_ethbeat_tvs(naming)
+            if df is not None:
                 df['metric_key'] = 'tvl'
                 df['origin_key'] = origin_key
                 # max_date = df['date'].max()
@@ -160,8 +239,7 @@ class AdapterL2Beat(AbstractAdapter):
     
     def extract_stages(self, projects_to_load):
         stages = []
-        url = f"https://l2beat.com/api/scaling/summary"
-        response = api_get_call(url)
+        response = {'projects': self.get_ethbeat_projects()}
 
         # Get current main_config to compare against new L2Beat values
         current_config = get_main_config()
@@ -270,11 +348,8 @@ class AdapterL2Beat(AbstractAdapter):
         return df
     
     def extract_sys_l2beat(self):
-        data = api_get_call("https://l2beat.com/api/scaling/summary")
-        data['projects']
-        df = pd.DataFrame(data['projects'])
-        # transpose the dataframe
-        df = df.T
+        projects = self.get_ethbeat_projects()
+        df = pd.DataFrame.from_dict(projects, orient='index')
 
         ## extract the tvs column
         for badge in ['VM', 'DA', 'Stack', 'Infra']:
@@ -357,26 +432,13 @@ class AdapterL2Beat(AbstractAdapter):
         ## iterate over each row of the df and call 
         for i, row in df_meta.iterrows():
             naming = row['slug']
-            url = f"https://l2beat.com/api/scaling/tvs/{naming}?range=max"       
-            response_json = api_get_call(url, sleeper=10)
+            df = self.get_ethbeat_tvs(row['index'], sleeper=10, retries=15) ## ETHBEAT takes the project id
 
-            if 'data' not in response_json:
-                print(f"Error with {naming}: {response_json}")
+            if df is None or df.empty:
+                print(f"Error with {naming}: no TVS chart")
                 time.sleep(10)
                 continue
 
-            df = pd.json_normalize(response_json['data']['chart'], record_path=['data'], sep='_')
-
-            ## only keep the columns 0 (date), 1 (canonical tvl), 2 (external tvl), 3 (native tvl)
-            df = df.iloc[:,[0,1,2,3]]
-            df['date'] = pd.to_datetime(df[0],unit='s')
-            df['date'] = df['date'].dt.date
-
-            df.drop([0], axis=1, inplace=True)
-            ## sum column 1,2,3
-            df['value'] = df.iloc[:,0:3].sum(axis=1)
-            ## drop the 3 tvl columns
-            df = df[['date','value']]
             df['metric_key'] = 'tvl'
             df['l2beat_slug'] = naming
             df_main = pd.concat([df_main, df])

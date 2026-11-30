@@ -74,19 +74,15 @@ class AdapterCrossCheck(AbstractAdapter):
                     dfMain = pd.concat([dfMain, df], ignore_index=True)        
 
                 elif project.cross_check_type == 'l2beat':
-                    if project.origin_key == 'ethereum':
-                        response_json = api_get_call(f"https://l2beat.com/api/scaling/activity/{project.aliases_l2beat_slug}?range=1y")
-                    else:
-                        response_json = api_get_call(f"https://l2beat.com/api/scaling/activity/{project.aliases_l2beat_slug}?range=max")
+                    ## ETHBEAT API takes the project id (aliases_l2beat), not the slug
+                    range_param = '1y' if project.origin_key == 'ethereum' else 'max'
+                    response_json = api_get_call(f"https://api.ethbeat.org/v1/activity/{project.aliases_l2beat}?range={range_param}")
                     
                     if response_json:
-                        df = df = pd.json_normalize(response_json['data']['chart'], record_path=['data'])
-                        ## only keep the columns 0 (date) and 1 (transactions)
-                        df = df.iloc[:,[0,1]]                     
-                        df.rename(columns={1:'value'}, inplace=True)
-
-                        df['date'] = pd.to_datetime(df[0],unit='s').dt.date
-                        df.drop([0], axis=1, inplace=True)
+                        df = pd.DataFrame({
+                            'value': [p['txCount'] for p in response_json],
+                            'date': pd.to_datetime([p['timestamp'] for p in response_json], unit='s').date,
+                        })
                         df['metric_key'] = metric_key
                         df['origin_key'] = project.origin_key
 
