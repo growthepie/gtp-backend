@@ -13,7 +13,6 @@ table is applied in one transaction and each changed row is logged. Manual edits
     # ... edit mapping.yml ...
     python -m src.economics_mapping apply   mapping.yml --reason "..." [--allow-delete] [--dry-run]
     python -m src.economics_mapping sync-dune [--dry-run]
-    python -m src.economics_mapping migrate [--dry-run]           # one-off: load the YAML from gtp-dna main
 
 Formats:
     canonical df (this module): origin_key, name, settlement_layer (l1|beacon|celestia|eigenda), from_address,
@@ -430,12 +429,6 @@ def sync_to_dune(db_connector, dry_run: bool = False, csv_path: str = None, sour
     """
     import requests
 
-    with db_connector.engine.connect() as conn:
-        migrated = conn.execute(text(f"SELECT 1 FROM {SCHEMA}.{LOG_TABLE} WHERE source = 'migration' LIMIT 1")).fetchone()
-    if not migrated:
-        raise RuntimeError("sys_economics_mapping has not been migrated from gtp-dna yet "
-                           "(python -m src.economics_mapping migrate) - refusing to push it to Dune")
-
     df = load_mapping(db_connector)
     errors = validate(df)
     if errors:
@@ -481,25 +474,6 @@ def sync_to_dune(db_connector, dry_run: bool = False, csv_path: str = None, sour
 
 
 # ---------------------------------------------------------------------------
-# one-off migration from gtp-dna
-# ---------------------------------------------------------------------------
-
-def load_yaml_from_gtp_dna(ref: str = "main") -> pd.DataFrame:
-    import yaml
-    from src.gtp_dna import get_gtp_dna_file
-    return yaml_to_df(yaml.safe_load(get_gtp_dna_file("economics_da/economics_mapping.yml", ref=ref)))
-
-
-def migrate_from_gtp_dna(db_connector, dry_run: bool = False, ref: str = "main") -> dict:
-    """Make Postgres equal to the gtp-dna YAML (incl. deleting stale rows). Logged with source='migration',
-    which backfill_economics ignores."""
-    target = load_yaml_from_gtp_dna(ref)
-    return apply_changes(db_connector, target, source="migration",
-                         reason=f"initial load from gtp-dna economics_da/economics_mapping.yml@{ref}",
-                         allow_delete=True, dry_run=dry_run)
-
-
-# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -531,9 +505,6 @@ def main(argv=None):
     a.add_argument("--allow-delete", action="store_true")
     a.add_argument("--dry-run", action="store_true")
     a.add_argument("--no-dune", action="store_true", help="skip the Dune push after applying")
-    m = sub.add_parser("migrate", help="one-off: load gtp-dna economics_mapping.yml into Postgres")
-    m.add_argument("--ref", default="main")
-    m.add_argument("--dry-run", action="store_true")
     s = sub.add_parser("sync-dune", help="push the table to dune.growthepie.l2economics_mapping")
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--csv", help="also write the uploaded CSV here")
@@ -557,9 +528,6 @@ def main(argv=None):
         _print_plan(plan)
         if not args.dry_run and not args.no_dune and any(plan.values()):
             sync_to_dune(db, source="manual")
-    elif args.cmd == "migrate":
-        plan = migrate_from_gtp_dna(db, dry_run=args.dry_run, ref=args.ref)
-        _print_plan(plan)
     elif args.cmd == "sync-dune":
         print(sync_to_dune(db, dry_run=args.dry_run, csv_path=args.csv, source="manual"))
     elif args.cmd == "validate":
