@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta
 from airflow.sdk import dag, task
 from pendulum import now
-from src.misc.airflow_utils import alert_via_webhook, claude_fix_on_failure
+from src.misc.airflow_utils import alert_via_webhook
 
 # configured to run monthly on the 2nd
 # will not backfill automatically
@@ -12,7 +12,7 @@ from src.misc.airflow_utils import alert_via_webhook, claude_fix_on_failure
         'retries': 2,
         'email_on_failure': False,
         'retry_delay': timedelta(minutes=5),
-        'on_failure_callback': [alert_via_webhook, claude_fix_on_failure]
+        'on_failure_callback': alert_via_webhook
     },
     dag_id='other_qb_argot_tvs',
     description='Top TVS contracts which are verified.',

@@ -1,6 +1,6 @@
 from datetime import datetime,timedelta
 from airflow.sdk import dag, task
-from src.misc.airflow_utils import alert_via_webhook, claude_fix_on_failure
+from src.misc.airflow_utils import alert_via_webhook
 
 @dag(
     default_args={
@@ -8,7 +8,7 @@ from src.misc.airflow_utils import alert_via_webhook, claude_fix_on_failure
         'retries' : 2,
         'email_on_failure': False,
         'retry_delay' : timedelta(seconds=5),
-        'on_failure_callback': [alert_via_webhook, claude_fix_on_failure]
+        'on_failure_callback': alert_via_webhook
     },
     dag_id='utility_4byte',
     description='This DAG create a 4byte parquet export from relevant smart contract function signatures for our UserOp script.',
