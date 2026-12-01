@@ -433,12 +433,13 @@ def utility_archive():
 
         @task(task_id=f"archive_{origin_key}", execution_timeout=timedelta(hours=2))
         def run_archive(
+            origin: str = origin_key,
             table: str = table_name,
             bucket: str = bucket_default,
             keep_days: int = keep_days_default,
             chunk_size: int = chunk_size_default
         ):
-            logger.info("Starting archive task for %s (table: %s)", origin_key, table)
+            logger.info("Starting archive task for %s (table: %s)", origin, table)
             archive_chain(table, bucket, keep_days, chunk_size)
         run_archive()
 

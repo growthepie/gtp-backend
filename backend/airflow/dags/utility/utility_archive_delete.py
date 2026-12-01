@@ -448,6 +448,17 @@ def run_check_and_delete(
     logger.info("Query window start (mostly acts as a query speed up filter): %s", query_start_date)
     logger.info("DB min block (from here on we actually start comparing): %s", db_min_block)
 
+    if query_start_date > archival_date:
+        # Oldest DB row is newer than the archival cutoff: nothing can be deleted yet.
+        # Skip BQ entirely, the gtp_archive table may not exist yet for newly onboarded chains.
+        logger.info(
+            "Nothing to delete for %s: oldest DB date %s is after archival date %s.",
+            table_name,
+            query_start_date,
+            archival_date,
+        )
+        return
+
     bq_count = get_bq_count(bq_client, table_name, archival_date, query_start_date, db_min_block)
     db_count = get_db_count(db_connector, table_name, archival_date, query_start_date, db_min_block)
 
