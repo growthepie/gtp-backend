@@ -129,19 +129,26 @@ def check_sync_state(blocks, block_threshold):
 
     Args:
         blocks (dict): A dictionary mapping RPC URLs to their block numbers.
-        block_threshold (int): The maximum allowed difference between the highest block and a node's block before it is considered unsynced.
+        block_threshold (int): The maximum allowed difference between the reference (median) block and a node's block before it is considered unsynced.
 
     Returns:
         list: A list of URLs for nodes that are unsynced.
+
+    The reference is the median of the responding nodes, not the max: nodes are queried in parallel,
+    but a slow / rate-limited node answers after its retries (10-20 s later) and reports a newer head.
+    With the max as reference, that one late node made all healthy nodes look behind on fast chains
+    (2026-12-01: base, 0.2 s blocks, every RPC except a 429-ing onfinality got marked unsynced).
     """
-    max_block = max(blocks.values())
+    import statistics
+    responding = [b for b in blocks.values() if b]
+    ref_block = statistics.median(responding) if responding else 0
     notsynced_nodes = []
     for url, block in blocks.items():
         if block == 0:
             print(f"UNSYNCED: Node {url} is not responding (block == 0).")
             notsynced_nodes.append(url)
-        elif max_block - block > block_threshold:
-            print(f"UNSYNCED: Node {url} is too far behind. Max block: {max_block} // Node block: {block} // Behind by: {max_block - block}")
+        elif ref_block - block > block_threshold:
+            print(f"UNSYNCED: Node {url} is too far behind. Median block: {ref_block} // Node block: {block} // Behind by: {ref_block - block}")
             notsynced_nodes.append(url)
     return notsynced_nodes
 
@@ -204,7 +211,7 @@ def sync_check():
     Fetches the latest block numbers, checks sync state and full block support, then writes the
     synced flag for all nodes of a chain in one transaction.
 
-    The function sets a block threshold of 100 for 'arbitrum', 150 for 'robinhood' and 30 for other chains.
+    The function sets a block threshold of 100 for 'arbitrum', 75 for 'base', 150 for 'robinhood' and 30 for other chains.
     """
     db_connector = DbConnector()
 
@@ -212,6 +219,8 @@ def sync_check():
     for chain_name in chains:
         if chain_name == 'arbitrum':
             block_threshold = 100
+        elif chain_name == 'base':
+            block_threshold = 75 ## 0.2 s blocks: 75 blocks = 15 s (same rule as robinhood); 30 blocks would be only 6 s
         elif chain_name == 'robinhood':
             block_threshold = 150 ## 0.1 s blocks: 150 blocks = 15 s (same rule as rpc_probe: max(30 blocks, 15 s)); 30 blocks would be only 3 s
         else:
