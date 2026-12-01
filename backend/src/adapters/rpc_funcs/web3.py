@@ -105,8 +105,12 @@ class Web3CC:
         if 'hypersync' in self._w3.provider.endpoint_uri:
             print("Hypersync is enabled. Skipping connection check.")
         else:
-            if not self._w3.is_connected():
-                raise ConnectionError("Failed to connect to the node.")
+            # Probe with a real block read: some RPCs pass is_connected() (web3_clientVersion)
+            # but reject eth_blockNumber / eth_getBlockByNumber (e.g. worldchain.drpc.org, 2026-12-01).
+            try:
+                self._w3.eth.block_number
+            except Exception as e:
+                raise ConnectionError(f"Failed to connect to the node: eth_blockNumber failed ({str(e)[:200]})")
 
         self.eth = EthProxy(self._w3.eth, self._increment_call_count_and_rate_limit, self)
 
