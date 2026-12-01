@@ -489,7 +489,9 @@ class AdapterStablecoinBalances(AbstractAdapter):
         prices = self._get_prices(origin_key)
         by_address = {t['address'].lower(): t for t in tokens}
         token = df['token_address'].str.lower().map(by_address)
-        return (df[raw_col] / token.map(lambda t: 10 ** t['decimals'])) * token.map(lambda t: prices.get(t['token_id'], 0)).fillna(0)
+        # Dune returns uint256 amounts as strings; coerce before the division
+        raw = pd.to_numeric(df[raw_col], errors='coerce')
+        return (raw / token.map(lambda t: 10 ** t['decimals'])) * token.map(lambda t: prices.get(t['token_id'], 0)).fillna(0)
 
 
     #-#-#-# 2. Measurement #-#-#-#
