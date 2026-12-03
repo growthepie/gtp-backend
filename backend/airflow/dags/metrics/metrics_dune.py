@@ -652,6 +652,16 @@ def etl():
         # remove rows which are known false positives e.g. withdrawBond for taiko
         df = df[~((df.l2 == 'taiko') & (df.method == '0xc3daab96'))]
 
+        # only alert for chains with api_deployment_flag PROD/DEV; archived/unlisted chains stay in the mapping but aren't monitored
+        from sqlalchemy import text
+        with db_connector.engine.connect() as conn:
+            alert_chains = {r[0] for r in conn.execute(text(
+                "SELECT origin_key FROM sys_main_conf WHERE api_deployment_flag IN ('PROD', 'DEV')"))}
+        skipped = sorted(set(df.l2) - alert_chains)
+        if skipped:
+            print(f"Skipping alerts for chains not in PROD/DEV: {skipped}")
+        df = df[df.l2.isin(alert_chains)]
+
         if df.empty:
             return
 
