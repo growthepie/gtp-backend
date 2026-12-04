@@ -521,54 +521,147 @@ class NodeAdapter(AbstractAdapterRaw):
             raise
         return len(block['transactions'])
 
-    def check_range_has_transactions(self, start, end):
+    def check_range_has_transactions(self, start, end, w3=None):
         """
         Efficiently checks if a block range contains any transactions.
-        For single blocks, checks directly. For ranges, samples blocks to determine if likely empty.
+        Small ranges (<=5 blocks) are checked block by block; larger ranges are sampled.
 
         Args:
             start (int): Starting block number.
             end (int): Ending block number.
+            w3: Web3CC client to use (defaults to self.w3).
 
         Returns:
             bool: True if the range likely contains transactions, False if likely empty.
+
+        Raises:
+            Exception: if the RPC can't serve one of the checked blocks (callers decide how to fall back).
         """
-        if start == end:
-            # Single block - check directly
-            transaction_count = self.fetch_block_transaction_count(self.w3, start)
-            return transaction_count > 0
+        w3 = w3 or self.w3
+        range_size = end - start + 1
+        if range_size <= 5:
+            blocks = range(start, end + 1)
         else:
-            # Multi-block range - sample blocks to check
-            range_size = end - start + 1
-            if range_size <= 5:
-                # Small range - check all blocks
-                for block_num in range(start, end + 1):
-                    if self.fetch_block_transaction_count(self.w3, block_num) > 0:
-                        return True
-                return False
-            else:
-                # Large range - sample up to 5 blocks strategically
-                sample_blocks = [
-                    start,                           # First block
-                    start + range_size // 4,         # 25% through
-                    start + range_size // 2,         # Middle
-                    start + 3 * range_size // 4,     # 75% through
-                    end                              # Last block
-                ]
-                
-                # Remove duplicates and ensure all are within range
-                sample_blocks = list(set([b for b in sample_blocks if start <= b <= end]))
-                
-                for block_num in sample_blocks:
+            # Large range - sample up to 5 blocks strategically (first, 25%, middle, 75%, last)
+            blocks = sorted({start, start + range_size // 4, start + range_size // 2, start + 3 * range_size // 4, end})
+        for block_num in blocks:
+            if self.fetch_block_transaction_count(w3, block_num) > 0:
+                return True
+        return False
+
+    def filter_empty_ranges(self, ranges, max_rpc_fail_streak=3):
+        """
+        Drops missing ranges that contain no transactions, checking them in parallel
+        across all configured RPCs (each worker thread has its own client; RPCs get
+        max(workers, 2) threads since this is latency-bound, not throughput-bound).
+
+        - A range that errors on one RPC is re-queued for another RPC.
+        - An RPC that fails max_rpc_fail_streak ranges in a row is retired (rate limited,
+          flaky, or can't serve older blocks).
+        - A range that failed on every still-live RPC is kept (assume it has transactions).
+        - If every RPC is retired, the unchecked rest is deferred: it stays missing in the
+          DB and the next daily run (overlapping 3-day window) re-checks it. Assuming
+          "has transactions" there would turn thousands of empty-block gaps (e.g. scroll)
+          into single-block extractions.
+
+        Returns:
+            tuple: (ranges_to_backfill, deferred_ranges)
+        """
+        if not ranges:
+            return [], []
+        work = Queue()
+        for r in ranges:
+            work.put(r)
+
+        workers = []
+        for rpc_config in self.rpc_configs:
+            n_threads = max(int(rpc_config.get('workers') or 1), 2)
+            for _ in range(n_threads):
+                try:
+                    workers.append((rpc_config['url'], Web3CC(rpc_config)))
+                except Exception as e:
+                    print(f"Empty-range check: could not connect to {rpc_config['url']}: {e}")
+                    break
+        if not workers:
+            print(f"WARNING: no RPC available for the empty-range check; deferring all {len(ranges)} ranges to the next run.")
+            return [], list(ranges)
+
+        all_urls = {url for url, _ in workers}
+        lock = Lock()
+        kept = []
+        failed_on = {}  # range -> set of RPC urls it failed on
+        fail_streak = {url: 0 for url in all_urls}
+        retired = set()
+        state = {'in_flight': 0, 'done': 0, 'empty': 0}
+        total = len(ranges)
+        started = time.time()
+
+        def run_worker(url, w3):
+            while True:
+                with lock:
+                    if url in retired:
+                        return
                     try:
-                        if self.fetch_block_transaction_count(self.w3, block_num) > 0:
-                            return True
-                    except Exception as e:
-                        print(f"Warning: Could not check block {block_num}: {e}")
-                        # If we can't check, assume it has transactions to be safe
-                        return True
-                
-                return False
+                        block_range = work.get_nowait()
+                        state['in_flight'] += 1
+                    except Empty:
+                        if state['in_flight'] == 0:
+                            return
+                        block_range = None
+                if block_range is None:
+                    time.sleep(0.2)  # others still in flight and may re-queue
+                    continue
+
+                try:
+                    has_transactions = self.check_range_has_transactions(block_range[0], block_range[1], w3)
+                except Exception as e:
+                    with lock:
+                        failed = failed_on.setdefault(block_range, set())
+                        failed.add(url)
+                        fail_streak[url] += 1
+                        if fail_streak[url] >= max_rpc_fail_streak and url not in retired:
+                            retired.add(url)
+                            print(f"Empty-range check: retiring {url} after {fail_streak[url]} failures in a row (last: {str(e)[:200]})")
+                        if (all_urls - retired) - failed:
+                            work.put(block_range)  # let another live RPC try
+                        else:
+                            print(f"Warning: no RPC could check range {block_range[0]}-{block_range[1]}; assuming it has transactions.")
+                            kept.append(block_range)
+                            state['done'] += 1
+                        state['in_flight'] -= 1
+                    continue
+
+                with lock:
+                    fail_streak[url] = 0
+                    if has_transactions:
+                        kept.append(block_range)
+                    else:
+                        state['empty'] += 1
+                    state['done'] += 1
+                    state['in_flight'] -= 1
+                    if state['done'] % 2000 == 0:
+                        print(f"Empty-range check: {state['done']}/{total} ranges checked ({time.time() - started:.0f}s)")
+
+        threads = [Thread(target=run_worker, args=(url, w3), daemon=True) for url, w3 in workers]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        deferred = []
+        while True:
+            try:
+                deferred.append(work.get_nowait())
+            except Empty:
+                break
+        deferred.sort()
+
+        print(f"Empty-range check done in {time.time() - started:.0f}s with {len(threads)} threads over {len(all_urls)} RPCs: "
+              f"{state['empty']} empty, {len(kept)} to backfill, {len(deferred)} deferred.")
+        if deferred:
+            print(f"WARNING: all RPCs failed during the empty-range check; deferred {len(deferred)} unchecked ranges "
+                  f"({deferred[0][0]}-{deferred[-1][1]}) to the next run.")
+        return kept, deferred
 
     def backfill_missing_blocks(self, start_block, end_block, batch_size):
         """
@@ -600,14 +693,7 @@ class NodeAdapter(AbstractAdapterRaw):
         print(f"Found {len(missing_tx_ranges)} missing transaction ranges.")
         print(f"Found {len(missing_header_ranges)} missing ethereum block-header ranges.")
         print("Filtering transaction ranges with 0 transactions...")
-        filtered_ranges = []
-        
-        for start, end in missing_tx_ranges:
-            has_transactions = self.check_range_has_transactions(start, end)
-            if has_transactions:
-                filtered_ranges.append((start, end))
-            else:
-                print(f"...skipping empty range {start}-{end}")
+        filtered_ranges, _deferred = self.filter_empty_ranges(missing_tx_ranges)
 
         filtered_ranges.extend(missing_header_ranges)
         filtered_ranges = self.merge_block_ranges(filtered_ranges)

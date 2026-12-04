@@ -49,24 +49,30 @@ def backfiller_dag():
         def run_backfill_task(chain_name, backfill_start_date, backfill_end_date, batch_size):
             db_connector = DbConnector()
             active_rpc_configs, batch_size = get_chain_config(db_connector, chain_name)
-            w3 = None
-
-            for rpc_config in active_rpc_configs:
-                try:
-                    w3 = Web3CC(rpc_config)
-                    break
-                except Exception as e:
-                    print(f"Failed to connect to RPC URL: {rpc_config['url']} with error: {e}")
-
-            if not w3:
-                raise ConnectionError("Failed to connect to any provided RPC node.")
-
             start_date_obj = datetime.strptime(backfill_start_date, "%Y-%m-%d")
             end_date_obj = datetime.strptime(backfill_end_date, "%Y-%m-%d")
             start_timestamp = date_to_unix_timestamp(start_date_obj.year, start_date_obj.month, start_date_obj.day)
             end_timestamp = date_to_unix_timestamp(end_date_obj.year, end_date_obj.month, end_date_obj.day)
-            start_block = find_first_block_of_day(w3, start_timestamp)
-            end_block = find_last_block_of_day(w3, end_timestamp)
+
+            # Resolve the day boundaries on the first RPC that can actually serve them.
+            # Passing the connect probe (eth_blockNumber) isn't enough: some RPCs are
+            # rate-limited, flaky, or keyless/pruned and only serve the most recent blocks
+            # (e.g. rpc-mantle.blockmachine.io: "most recent 100 blocks only").
+            start_block = end_block = None
+            last_error = None
+            for rpc_config in active_rpc_configs:
+                try:
+                    w3 = Web3CC(rpc_config)
+                    start_block = find_first_block_of_day(w3, start_timestamp)
+                    end_block = find_last_block_of_day(w3, end_timestamp)
+                    print(f"Resolved block range {start_block}-{end_block} using RPC URL: {rpc_config['url']}")
+                    break
+                except Exception as e:
+                    last_error = e
+                    print(f"Could not resolve block range with RPC URL: {rpc_config['url']}: {e}")
+
+            if start_block is None or end_block is None:
+                raise ConnectionError(f"No configured RPC could resolve the backfill block range. Last error: {last_error}")
 
             adapter_params = {'chain': chain_name, 'rpc_configs': active_rpc_configs}
             node_adapter = NodeAdapter(adapter_params, db_connector)
