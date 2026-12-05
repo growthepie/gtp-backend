@@ -2925,3 +2925,32 @@ class DbConnector:
                 with self.engine.begin() as conn:
                         result = conn.execute(insert_sql, row)
                 return result.rowcount
+
+        def get_highlights_sent_log(self, channel: str, days: int = 10) -> pd.DataFrame:
+                """
+                Highlight messages already posted to `channel` with a highlight date in the last `days` days.
+                Table: public.highlights_sent_log (see queries/postgres/highlights_sent_log_ddl.sql).
+                """
+                exec_string = text("""
+                    SELECT channel, date, origin_key, metric_key, type, metric_group, kind, growth_pct_growth
+                    FROM public.highlights_sent_log
+                    WHERE channel = :channel
+                        AND date >= current_date - make_interval(days => :days)
+                """)
+                with self.engine.connect() as conn:
+                        df = pd.read_sql(exec_string, conn, params={"channel": channel, "days": days})
+                return df
+
+        def insert_highlights_sent_log(self, row: dict) -> int:
+                """
+                Append-only insert of one posted highlight message (written by other_highlights_bot right after sending).
+                Expects keys: channel, date, origin_key, metric_key, type, metric_group, kind, growth_pct_growth.
+                """
+                insert_sql = text("""
+                    INSERT INTO public.highlights_sent_log (channel, date, origin_key, metric_key, type, metric_group, kind, growth_pct_growth)
+                    VALUES (:channel, :date, :origin_key, :metric_key, :type, :metric_group, :kind, :growth_pct_growth)
+                    ON CONFLICT (channel, date, origin_key, metric_key, type) DO NOTHING
+                """)
+                with self.engine.begin() as conn:
+                        result = conn.execute(insert_sql, row)
+                return result.rowcount

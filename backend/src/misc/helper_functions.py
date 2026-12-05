@@ -464,8 +464,10 @@ def send_telegram_message(
         
     if response.status_code != 200:
         print(f"Error sending message: {response.text}")
+        return False
     else:
         print("✅ Message sent successfully!")
+        return True
 
 def generate_screenshot(
     url: str,
@@ -1288,3 +1290,101 @@ def highlights_prep(df, gtp_metrics):
         highlights.append(highlight_dict)
         
     return highlights
+
+## Metrics that move together and should not each get their own highlight message
+HIGHLIGHT_METRIC_GROUPS = {
+    'fees': 'fees_profit',
+    'profit': 'fees_profit',
+    'market_cap': 'market_cap_fdv',
+    'fdv': 'market_cap_fdv',
+}
+
+def highlight_sent_row(highlight, origin_key, channel):
+    """Build the highlights_sent_log row (also the dedup identity) for a highlight dict from highlights_prep()."""
+    highlight_type = highlight['type']
+    if highlight_type.startswith('growth_'):
+        kind = 'growth'
+    elif highlight_type.startswith('lifetime_'):
+        kind = 'lifetime'
+    else:
+        kind = 'ath'
+
+    growth_pct = highlight['others'].get('growth_pct_growth')
+    if growth_pct is None or pd.isna(growth_pct):
+        ## growth rows without a pct are "infinite growth" (prior value was 0)
+        growth_pct = float('inf') if kind == 'growth' else None
+
+    return {
+        'channel': channel,
+        'date': datetime.strptime(highlight['date'], '%Y-%m-%d').date(),
+        'origin_key': origin_key,
+        'metric_key': highlight['metric_key'],
+        'type': highlight_type,
+        'metric_group': HIGHLIGHT_METRIC_GROUPS.get(highlight['metric_id'], highlight['metric_id']),
+        'kind': kind,
+        'growth_pct_growth': None if growth_pct is None else float(growth_pct),
+    }
+
+def highlight_fired_key(sent_row):
+    """Event identity used to attribute an event to the highest-priority origin: (metric_group, kind, date)."""
+    kind = sent_row['kind']
+    if kind == 'ath':
+        kind = 'ath_multiple' if sent_row['type'].startswith('ath_multiple') else 'ath_regular'
+    return (sent_row['metric_group'], kind, sent_row['date'])
+
+def highlights_dedup(highlights, origin_key, sent_rows, fired_by_other_origins=None, channel='telegram',
+                     growth_cooldown_days=7, growth_override_factor=1.5, ath_regular_cooldown_days=3):
+    """
+    Drop highlights that would repeat a message that was already posted (or is about to be posted in this run).
+
+    highlights: list of highlight dicts (highlights_prep output), ordered by priority.
+    sent_rows: list of highlights_sent_log rows (dicts) already posted to this channel, all origins.
+    fired_by_other_origins: set of highlight_fired_key() tuples that fired for a higher-priority origin in this
+        run (whether or not it was posted) - those events are attributed to that origin and skipped here.
+        A threshold crossing (ath_multiple) is only covered by another threshold crossing, never by a plain ATH.
+
+    Rules:
+    - one message per (origin, metric_group, kind) per highlight date (sibling metrics, usd/eth variants, task retries)
+    - growth: skip if a growth message for the metric_group (any origin) was posted for one of the previous
+      `growth_cooldown_days` days, unless growth is more than `growth_override_factor` times the posted one.
+      A single spike day otherwise keeps the rolling 7d growth highlight firing for a week.
+    - ath_regular: skip if any ATH message for this origin + metric_group was posted within
+      `ath_regular_cooldown_days` days. Threshold crossings (ath_multiple) always pass.
+    Returns the list of (highlight, sent_row) tuples to post.
+    """
+    fired_by_other_origins = fired_by_other_origins or set()
+    considered = [r for r in sent_rows if r['channel'] == channel]
+    result = []
+
+    for highlight in highlights:
+        row = highlight_sent_row(highlight, origin_key, channel)
+        group, kind, date = row['metric_group'], row['kind'], row['date']
+        same_event = [r for r in considered if r['metric_group'] == group and r['kind'] == kind]
+
+        fired_key = highlight_fired_key(row)
+        covering_kinds = ['ath_multiple', 'ath_regular'] if fired_key[1] == 'ath_regular' else [fired_key[1]]
+        if any((group, k, date) in fired_by_other_origins for k in covering_kinds):
+            print(f"...skip {origin_key} {row['metric_key']} {row['type']}: already covered by a higher-priority origin")
+            continue
+
+        if any(r['origin_key'] == origin_key and r['date'] == date for r in same_event):
+            print(f"...skip {origin_key} {row['metric_key']} {row['type']}: {group}/{kind} already posted for {date}")
+            continue
+
+        if kind == 'growth':
+            prior = [r['growth_pct_growth'] for r in same_event
+                     if 0 <= (date - r['date']).days <= growth_cooldown_days]
+            prior = [float('inf') if p is None or pd.isna(p) else p for p in prior]
+            if prior and not row['growth_pct_growth'] > growth_override_factor * max(prior):
+                print(f"...skip {origin_key} {row['metric_key']} {row['type']}: growth cooldown for {group}")
+                continue
+
+        if row['type'].startswith('ath_regular'):
+            if any(r['origin_key'] == origin_key and 0 <= (date - r['date']).days < ath_regular_cooldown_days for r in same_event):
+                print(f"...skip {origin_key} {row['metric_key']} {row['type']}: ATH cooldown for {group}")
+                continue
+
+        considered.append(row)
+        result.append((highlight, row))
+
+    return result

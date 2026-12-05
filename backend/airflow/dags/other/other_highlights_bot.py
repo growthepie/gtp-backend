@@ -28,7 +28,7 @@ def highlights_bot():
         from src.db_connector import DbConnector
         from src.misc.jinja_helper import execute_jinja_query
         from src.config import gtp_metrics_new
-        from src.misc.helper_functions import highlights_prep, send_telegram_message, generate_screenshot
+        from src.misc.helper_functions import highlights_prep, highlights_dedup, highlight_sent_row, highlight_fired_key, send_telegram_message, generate_screenshot
         from src.main_config import get_main_config
 
         db_connector = DbConnector()
@@ -37,10 +37,15 @@ def highlights_bot():
         TG_BOT_TOKEN = os.getenv("GROWTHEPIE_BOT_TOKEN")
         TG_CHAT_ID = "@growthepie_alerts"
 
+        ## Order matters: when the same event fires for several origins, the first one listed gets the message.
         run_dict = {
-            'ethereum_ecosystem': 'Ethereum Ecosystem',
             'ethereum': 'Ethereum Mainnet',
+            'ethereum_ecosystem': 'Ethereum Ecosystem',
         }
+
+        ## Messages already posted (repeat suppression, see highlights_dedup) + events that fired for earlier origins in this run
+        sent_rows = db_connector.get_highlights_sent_log('telegram', days=10).to_dict('records')
+        fired = set()
         
         for origin_key, name in run_dict.items():
             query_params = {
@@ -52,8 +57,14 @@ def highlights_bot():
 
             if not df.empty:
                 highlights = highlights_prep(df, gtp_metrics_new)
+                ## only 3x growth pct highlights to TG for 1 day growth
+                highlights = [h for h in highlights if not (h['type'] == 'growth_1' and not h['others']['growth_pct_growth'] > 3)]
 
-                for highlight in highlights:
+                to_send = highlights_dedup(highlights, origin_key, sent_rows, fired)
+                for h in highlights:
+                    fired.add(highlight_fired_key(highlight_sent_row(h, origin_key, 'telegram')))
+
+                for highlight, sent_row in to_send:
                     metric_key = highlight['metric_key']
                     metric_id = highlight['metric_id']
                     date = highlight['date']
@@ -90,12 +101,15 @@ def highlights_bot():
                         filename = f"{date}_{metric_key}.png"
                         generate_screenshot(url, filename, width=1400, height=1000, wait_for_timeout=5000, selector=r".rounded-\[18px\].bg-color-bg-default")
                         #send_discord_message(message, os.getenv("GTP_AI_WEBHOOK_URL"), image_paths=f"generated_images/{filename}")
-                        send_telegram_message(TG_BOT_TOKEN, TG_CHAT_ID, message, image_path=f"generated_images/{filename}")
+                        sent_ok = send_telegram_message(TG_BOT_TOKEN, TG_CHAT_ID, message, image_path=f"generated_images/{filename}")
                     else:
-                        ## only 3x growth pct highlights to TG
-                        if highlight['others']['growth_pct_growth'] > 3:
-                            #send_discord_message(message, os.getenv("GTP_AI_WEBHOOK_URL"))
-                            send_telegram_message(TG_BOT_TOKEN, TG_CHAT_ID, message)
+                        #send_discord_message(message, os.getenv("GTP_AI_WEBHOOK_URL"))
+                        sent_ok = send_telegram_message(TG_BOT_TOKEN, TG_CHAT_ID, message)
+
+                    ## log right after a confirmed send so retries and later runs don't repeat this message
+                    if sent_ok:
+                        db_connector.insert_highlights_sent_log(sent_row)
+                        sent_rows.append(sent_row)
                         
     @task()
     def run_highlights_discord():
