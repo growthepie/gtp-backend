@@ -76,10 +76,9 @@ backend/temp_img.png
 backend/temp_img.svg
 backend/temp_img.webp
 backend/celo_fee_cache.json
-backend/src/api/og_resources/metrics_data.json
 backend/src/api/og_resources/quick-bites/celo-report_full.webp
 backend/src/api/og_resources/quick-bites/celo-report.webp
-backend/src/api/og_resources/metrics_data.json
+backend/src/api/og_resources/screenshot_status.json
 backend/src/oli/api/env-file.env
 vera/state/
 backend/script_vera_dry_run.py

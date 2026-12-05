@@ -26,6 +26,8 @@ BASE_URL = 'https://www.growthepie.com'
 # Path to backdrop image (same directory as this script)
 OG_BACKDROP_PATH = SCRIPT_DIR / "og_resources/og_backdrop.png"
 METRICS_DATA_PATH = SCRIPT_DIR / "og_resources/metrics_data.json"
+# Run state (which routes already have an image), written by every run - gitignored, kept out of metrics_data.json
+SCREENSHOT_STATUS_PATH = SCRIPT_DIR / "og_resources/screenshot_status.json"
 
 # OG Image dimensions
 OG_WIDTH = 1200
@@ -73,23 +75,17 @@ QUICK_BITES_LOCAL_DIR = SCRIPT_DIR / "og_resources/quick-bites"
 
 
 def load_screenshot_status():
-    """Load the screenshot status from metrics_data.json. Returns a dict of route -> {"updated": bool}."""
-    if METRICS_DATA_PATH.exists():
-        with open(METRICS_DATA_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data.get("screenshot_status", {})
+    """Load the screenshot status from screenshot_status.json. Returns a dict of route -> {"updated": bool}."""
+    if SCREENSHOT_STATUS_PATH.exists():
+        with open(SCREENSHOT_STATUS_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
     return {}
 
 
 def save_screenshot_status(status):
-    """Save the screenshot status back into metrics_data.json under 'screenshot_status'."""
-    data = {}
-    if METRICS_DATA_PATH.exists():
-        with open(METRICS_DATA_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    data["screenshot_status"] = status
-    with open(METRICS_DATA_PATH, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
+    """Save the screenshot status to screenshot_status.json (gitignored run state)."""
+    with open(SCREENSHOT_STATUS_PATH, "w", encoding="utf-8") as f:
+        json.dump(status, f, indent=2)
 
 
 def sync_quick_bites_from_github():
