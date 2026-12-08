@@ -629,7 +629,7 @@ def etl():
         import os
         from src.db_connector import DbConnector
         from src.adapters.adapter_dune import AdapterDune
-        from src.economics_mapping_agent import handle_alerts
+        from src.economics_mapping_agent import handle_alerts, recheck_outages
 
         adapter_params = {
             'api_key' : os.getenv("DUNE_API")
@@ -644,6 +644,13 @@ def etl():
         }
         db_connector = DbConnector()
         ad = AdapterDune(adapter_params, db_connector)
+
+        # follow up on earlier 'outage' verdicts (alert query fires only once per stop): resolved -> note, stale -> ping
+        try:
+            recheck_outages(db_connector, ad)
+        except Exception as e:
+            print(f"outage recheck failed: {e}")
+
         df = ad.extract(load_params)
 
         if df.empty:
