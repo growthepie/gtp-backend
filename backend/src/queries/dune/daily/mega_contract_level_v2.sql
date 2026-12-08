@@ -1,6 +1,8 @@
 -- v2 (incremental): returns complete days >= start_date (YYYY-MM-DD) up to the last day Dune has fully ingested
 -- (block_date < date_trunc('day', max(block_time))). Airflow passes start_date = last day loaded in our DB + 1.
 -- Dune query 9134315 (https://dune.com/queries/9134315), generated from 6360383.
+-- Excludes native transfers (gas_used = 60000, same definition as 6364531 / mega_native_transfer_hourly_v2) since 2026-12-08:
+-- they were double counted (native_transfer category + receiver's label category) -> negative unlabeled.
 -- Column order here is important! Will be split up later
 
 with price_eth as (
@@ -38,6 +40,7 @@ WHERE block_date < (SELECT least(current_date, CAST(date_trunc('day', max(block_
   AND block_date >= CAST('{{start_date}}' AS date)
   AND "to" IS NOT NULL
   AND "data" IS NOT NULL
+  AND gas_used <> 60000 -- native transfers: counted once in native_transfer (category level / 0x...EeEe), not again under the receiver
   AND gas_price > 0
 GROUP BY 1,2
 --Having count(*) > 3

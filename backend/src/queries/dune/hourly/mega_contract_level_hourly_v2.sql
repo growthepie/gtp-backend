@@ -82,6 +82,7 @@ WHERE block_time < (SELECT least(date_trunc('hour', now()), date_trunc('hour', m
     AND block_date >= CAST(date_trunc('day', from_iso8601_timestamp('{{start_time}}')) AS date)
   AND "to" IS NOT NULL
   AND "data" IS NOT NULL
+  AND gas_used <> 60000 -- native transfers: counted once in native_transfer (category level / 0x...EeEe), not again under the receiver
   AND gas_price > 0
 GROUP BY 1,2
 --Having count(*) > 3

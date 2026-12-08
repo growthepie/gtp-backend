@@ -1539,9 +1539,10 @@ class DbConnector:
                                 t.date,
                                 'unlabeled' as category_id,
                                 '{chain}' as origin_key,
-                                t.gas_fees_eth - l.gas_fees_eth as gas_fees_eth,
-                                t.gas_fees_usd - l.gas_fees_usd as gas_fees_usd,
-                                t.txcount - l.txcount as txcount
+                                -- clamped at 0: total and labeled can come from different sources (e.g. Dune chains), so labeled can slightly exceed total
+                                greatest(t.gas_fees_eth - coalesce(l.gas_fees_eth, 0), 0) as gas_fees_eth,
+                                greatest(t.gas_fees_usd - coalesce(l.gas_fees_usd, 0), 0) as gas_fees_usd,
+                                greatest(t.txcount - coalesce(l.txcount, 0), 0) as txcount
                         from total_usage t
                         left join labeled_usage l on t.date = l.date
                 '''

@@ -312,6 +312,9 @@ class AdapterSQL(AbstractAdapter):
                 days_mapping = 10000
                 print(f"...aggregating sub categories for {chain} and last {days_mapping} days...")
                 df = self.db_connector.get_blockspace_sub_categories(chain, days_mapping)
+                if chain == 'megaeth':
+                    ## native_transfer row comes from Dune (6364531); a label-derived row (0x7777..8f8c 'Gas Funding Wallet') has the same key and would overwrite it
+                    df = df[df['category_id'] != 'native_transfer']
                 df.set_index(['date', 'category_id' ,'origin_key'], inplace=True)
 
                 print(f"...upserting sub categories for {chain}. Total rows: {df.shape[0]}...")
