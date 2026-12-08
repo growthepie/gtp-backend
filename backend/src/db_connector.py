@@ -2954,3 +2954,142 @@ class DbConnector:
                 with self.engine.begin() as conn:
                         result = conn.execute(insert_sql, row)
                 return result.rowcount
+
+        def get_trace_runs(self, origin_key: str, from_date) -> pd.DataFrame:
+                """
+                Days of the trace aggregation that are already loaded (public.sys_trace_runs) since `from_date`.
+                Tables: src/queries/postgres/traces/traces_ddl.sql.
+                """
+                exec_string = text("""
+                    SELECT date, source, ruleset_version, min_tx
+                    FROM sys_trace_runs
+                    WHERE origin_key = :origin_key AND date >= :from_date
+                """)
+                with self.engine.connect() as conn:
+                        df = pd.read_sql(exec_string, conn, params={"origin_key": origin_key, "from_date": from_date})
+                return df
+
+        def upsert_trace_day(self, origin_key: str, date, files: dict, run_row: dict, dry_run: bool = False) -> dict:
+                """
+                Replaces one day of blockspace_fact_entry_usage / blockspace_fact_call_edges and its sys_trace_runs row,
+                all in ONE transaction (delete + insert per (date, origin_key); hll columns can't go through upsert_table).
+
+                files: CSVs written by src/adapters/traces/aggregate.export_csv -> keys usage, reg_tx, reg_users, edges.
+                       reg_* hold one (row_id, register index, rank) per HyperLogLog register; the sketches are rebuilt
+                       here with Postgres' own hll code, so they are byte-identical to sketches built in the database.
+                run_row: source, ruleset_version, min_tx, tx_count, frame_count, usage_rows, edge_rows, stats, runtime_seconds.
+                dry_run: load into session-temporary tables built from the real DDL (they shadow the real names) and
+                         roll back. Nothing is written; works before the real tables exist. Returns sizes as well.
+                Table names stay unqualified on purpose (that is what makes dry_run work).
+                """
+                from src.adapters.traces import hll
+
+                day = str(date)
+                staging = {
+                        "usage": ("tmp_trace_usage", "row_id bigint, entry_address bytea, callee_address bytea, via_wallet boolean, "
+                                                      "tx_count bigint, tx_count_success bigint, call_count bigint, users bigint"),
+                        "reg_tx": ("tmp_trace_reg_tx", "row_id bigint, idx integer, rho integer"),
+                        "reg_users": ("tmp_trace_reg_users", "row_id bigint, idx integer, rho integer"),
+                        "edges": ("tmp_trace_edges", "caller_address bytea, callee_address bytea, call_type text, call_count bigint, "
+                                                      "tx_count bigint, failed_call_count bigint, value_eth double precision, min_depth smallint"),
+                }
+                result = {"dry_run": dry_run}
+                raw = self.engine.raw_connection()
+                try:
+                        cur = raw.cursor()
+                        if dry_run:
+                                ddl_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "queries", "postgres", "traces", "traces_ddl.sql")
+                                with open(ddl_path) as fh:
+                                        ddl = fh.read()
+                                cur.execute(ddl.replace("CREATE TABLE IF NOT EXISTS public.", "CREATE TEMP TABLE ").replace(" ON public.", " ON "))
+                        for name, (table, cols) in staging.items():
+                                cur.execute(f"CREATE TEMP TABLE {table} ({cols}) ON COMMIT DROP")
+                                with open(files[name]) as fh:
+                                        cur.copy_expert(f"COPY {table} FROM STDIN WITH (FORMAT csv)", fh)
+                        cur.execute("ANALYZE tmp_trace_usage; ANALYZE tmp_trace_reg_tx; ANALYZE tmp_trace_reg_users")
+
+                        cur.execute("DELETE FROM blockspace_fact_entry_usage WHERE date = %s AND origin_key = %s", (day, origin_key))
+                        cur.execute(f"""
+                            INSERT INTO blockspace_fact_entry_usage
+                                (date, origin_key, entry_address, callee_address, via_wallet, tx_count, tx_count_success, call_count, users, hll_tx, hll_users)
+                            SELECT %s, %s, u.entry_address, u.callee_address, u.via_wallet, u.tx_count, u.tx_count_success, u.call_count, u.users,
+                                   coalesce(t.s, hll_empty({hll.HLL_PARAMS_SQL})), coalesce(us.s, hll_empty({hll.HLL_PARAMS_SQL}))
+                            FROM tmp_trace_usage u
+                            LEFT JOIN (SELECT row_id, {hll.REBUILD_SQL_EXPR} AS s FROM tmp_trace_reg_tx GROUP BY 1) t ON t.row_id = u.row_id
+                            LEFT JOIN (SELECT row_id, {hll.REBUILD_SQL_EXPR} AS s FROM tmp_trace_reg_users GROUP BY 1) us ON us.row_id = u.row_id
+                        """, (day, origin_key))
+                        result["usage_rows"] = cur.rowcount
+
+                        cur.execute("DELETE FROM blockspace_fact_call_edges WHERE date = %s AND origin_key = %s", (day, origin_key))
+                        cur.execute("""
+                            INSERT INTO blockspace_fact_call_edges
+                                (date, origin_key, caller_address, callee_address, call_type, call_count, tx_count, failed_call_count, value_eth, min_depth)
+                            SELECT %s, %s, caller_address, callee_address, call_type, call_count, tx_count, failed_call_count, value_eth, min_depth
+                            FROM tmp_trace_edges
+                        """, (day, origin_key))
+                        result["edge_rows"] = cur.rowcount
+
+                        # sketch self-check on what was just written: union of all tx sketches, and the worst large row
+                        cur.execute("""
+                            SELECT hll_cardinality(hll_union_agg(hll_tx)),
+                                   max(abs(hll_cardinality(hll_tx) - tx_count) / tx_count) FILTER (WHERE tx_count >= 1000),
+                                   max(abs(hll_cardinality(hll_users) - users) / users) FILTER (WHERE users >= 1000)
+                            FROM blockspace_fact_entry_usage WHERE date = %s AND origin_key = %s
+                        """, (day, origin_key))
+                        est, err_tx, err_users = cur.fetchone()
+                        result["hll_tx_union_estimate"] = float(est) if est is not None else None
+                        result["hll_tx_max_rel_error_large_rows"] = float(err_tx) if err_tx is not None else None
+                        result["hll_users_max_rel_error_large_rows"] = float(err_users) if err_users is not None else None
+
+                        stats = dict(run_row.get("stats") or {})
+                        # The union of all tx sketches must match the exact number of transactions with usage
+                        # (HLL error ~2.3%). Checked before the commit, so a day with broken sketches is never stored.
+                        exact = stats.get("tx_usage")
+                        if exact and exact > 10_000 and (est is None or abs(float(est) - exact) / exact > 0.10):
+                                raise RuntimeError(f"Sketch check failed for {origin_key} {day}: union of hll_tx estimates {est} vs {exact} exact transactions")
+
+                        stats.update({k: v for k, v in result.items() if k.startswith("hll_")})
+                        cur.execute("""
+                            INSERT INTO sys_trace_runs (origin_key, date, source, ruleset_version, min_tx, tx_count, frame_count,
+                                                        usage_rows, edge_rows, stats, runtime_seconds, finished_at)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
+                            ON CONFLICT (origin_key, date) DO UPDATE SET
+                                source = EXCLUDED.source, ruleset_version = EXCLUDED.ruleset_version, min_tx = EXCLUDED.min_tx,
+                                tx_count = EXCLUDED.tx_count, frame_count = EXCLUDED.frame_count, usage_rows = EXCLUDED.usage_rows,
+                                edge_rows = EXCLUDED.edge_rows, stats = EXCLUDED.stats, runtime_seconds = EXCLUDED.runtime_seconds,
+                                finished_at = EXCLUDED.finished_at
+                        """, (origin_key, day, run_row["source"], run_row["ruleset_version"], run_row["min_tx"], run_row.get("tx_count"),
+                              run_row.get("frame_count"), result["usage_rows"], result["edge_rows"], json.dumps(stats),
+                              run_row.get("runtime_seconds")))
+
+                        if dry_run:
+                                cur.execute("""
+                                    SELECT pg_total_relation_size('blockspace_fact_entry_usage'::regclass),
+                                           pg_total_relation_size('blockspace_fact_call_edges'::regclass)
+                                """)
+                                result["usage_bytes"], result["edges_bytes"] = cur.fetchone()
+                                raw.rollback()
+                        else:
+                                raw.commit()
+                except Exception:
+                        raw.rollback()
+                        raise
+                finally:
+                        raw.close()
+                return result
+
+        def execute_trace_retention(self, origin_key: str, keep_days: int) -> dict:
+                """
+                Deletes trace aggregates older than `keep_days` days for one chain (blockspace_fact_entry_usage,
+                blockspace_fact_call_edges) together with their sys_trace_runs rows, so the run log always says
+                exactly which days are in the tables (a later backfill of a purged day is then not skipped as done).
+                """
+                deleted = {}
+                with self.engine.begin() as conn:
+                        for table in ("blockspace_fact_entry_usage", "blockspace_fact_call_edges", "sys_trace_runs"):
+                                res = conn.execute(
+                                        text(f"DELETE FROM {table} WHERE origin_key = :origin_key AND date < current_date - make_interval(days => :days)"),
+                                        {"origin_key": origin_key, "days": int(keep_days)},
+                                )
+                                deleted[table] = res.rowcount
+                return deleted
