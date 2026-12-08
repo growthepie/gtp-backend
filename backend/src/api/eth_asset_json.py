@@ -1117,8 +1117,10 @@ class EthAssetJSONCreation():
             if not logo or not logo.group(1).endswith('.XM'):
                 continue
             cells = [c.strip() for c in re.sub(r'<[^>]+>', '|', row).split('|') if c.strip()]
-            ## cells: rank, name, symbol, market cap, price, ...
-            mcap = re.match(r'\$([\d.,]+)\s*([TBM])', cells[3])
+            ## cells: rank, name, rank (duplicate), symbol, market cap, price, ...
+            mcap = re.match(r'\$([\d.,]+)\s*([TBM])', cells[4])
+            if mcap is None:
+                raise ValueError(f"Could not parse market cap for {cells[1]} on CompaniesMarketCap (column layout changed?): {cells[:6]}")
             mult = {'T': 1e12, 'B': 1e9, 'M': 1e6}[mcap.group(2)]
             items.append({
                 'key': cells[1].lower(), 'name': cells[1], 'category': 'commodity',
