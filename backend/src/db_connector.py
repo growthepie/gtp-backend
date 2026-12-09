@@ -3094,3 +3094,41 @@ class DbConnector:
                                 )
                                 deleted[table] = res.rowcount
                 return deleted
+
+        # ------------------------------------------------------------------ label registry (reg_* tables)
+        def get_reg_address_owner(self, origin_keys: list = None, include_pending: bool = True) -> pd.DataFrame:
+                """
+                Address -> owner_project from the label registry (vw_reg_address_owner; verdict 'delete' already excluded).
+                address is returned as lowercase 0x hex. include_pending=False keeps only verdict 'approve'.
+                """
+                where, params = [], {}
+                if origin_keys:
+                        where.append("origin_key = ANY(:origin_keys)")
+                        params["origin_keys"] = list(origin_keys)
+                if not include_pending:
+                        where.append("verdict = 'approve'")
+                sql = ("SELECT '0x' || encode(address, 'hex') AS address, origin_key, owner_project, product_key, org_slug, "
+                       "usage_category, contract_name, deployment_role, show_on_page, verdict, review_status, verification, "
+                       "confidence, updated_at FROM vw_reg_address_owner"
+                       + (" WHERE " + " AND ".join(where) if where else ""))
+                with self.engine.connect() as conn:
+                        return pd.read_sql(text(sql), conn, params=params)
+
+        def get_reg_apps(self) -> pd.DataFrame:
+                """All applications in the label registry (reg_apps) with their operating org."""
+                with self.engine.connect() as conn:
+                        return pd.read_sql(text("SELECT * FROM reg_apps ORDER BY slug"), conn)
+
+        def get_reg_change_log(self, since: str = None, table_name: str = None) -> pd.DataFrame:
+                """Label registry change log (reg_change_log), newest first. since: ISO timestamp, table_name: e.g. 'reg_addresses'."""
+                where, params = [], {}
+                if since:
+                        where.append("changed_at >= :since")
+                        params["since"] = since
+                if table_name:
+                        where.append("table_name = :table_name")
+                        params["table_name"] = table_name
+                sql = ("SELECT id, changed_at, table_name, row_key, action, actor, old_row, new_row FROM reg_change_log"
+                       + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY id DESC")
+                with self.engine.connect() as conn:
+                        return pd.read_sql(text(sql), conn, params=params)
